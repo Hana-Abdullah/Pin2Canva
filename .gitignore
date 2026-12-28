@@ -1,0 +1,9 @@
+# Local environment & credentials (never commit secrets!)
+.env
+.env.*
+*.local
+.clasp.json
+.clasprc.json
+node_modules/
+.DS_Store
+Thumbs.db

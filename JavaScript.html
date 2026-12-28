@@ -1,0 +1,1454 @@
+<script>
+(function () {
+  'use strict';
+
+  /* ========================================================================
+   * Application State
+   * ======================================================================== */
+
+  var state = {
+    redirectUri: window.__PIN2CANVA_WEB_APP_URL__ || '',
+    config: {
+      pinterestConfigured: false,
+      pinterestEnv: 'production',
+      canvaConfigured: false,
+      pinterestScopes: 'boards:read,pins:read',
+      canvaScopes: 'asset:read asset:write'
+    },
+    connections: {
+      pinterest: { configured: false, connected: false },
+      canva: { configured: false, connected: false }
+    },
+    duplicateStats: { totalEntries: 0 },
+    history: [],
+
+    // Boards
+    boards: [],
+    boardsBookmark: null,
+    boardsHasMore: false,
+    boardsLoading: false,
+    boardsError: '',
+    boardSearch: '',
+
+    // Active board & gallery
+    activeBoard: null,
+    pins: [],
+    pinsBookmark: null,
+    pinsHasMore: false,
+    pinsLoading: false,
+    pinsError: '',
+
+    // Cross-page selection map: pinId -> pin object
+    selectedPins: new Map(),
+
+    // Transfer orchestration
+    activeJob: null,
+    isStepping: false,
+    transferFilter: 'all',
+    oauthPopupOpenedAt: 0
+  };
+
+  /* ========================================================================
+   * DOM Helpers & XSS-Safe Utilities
+   * ======================================================================== */
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function escapeHtml(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function safeUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    var trimmed = url.trim();
+    if (/^https?:\/\/[^\s"'<>]+$/i.test(trimmed)) {
+      return trimmed;
+    }
+    return '';
+  }
+
+  function formatDate(ms) {
+    if (!ms) return '—';
+    try {
+      return new Date(ms).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    } catch (e) {
+      return '—';
+    }
+  }
+
+  function showToast(message, type) {
+    var stack = $('toastStack');
+    var el = document.createElement('div');
+    el.className = 'toast' + (type ? ' toast-' + type : '');
+
+    var textSpan = document.createElement('span');
+    textSpan.textContent = String(message || '');
+    el.appendChild(textSpan);
+
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', 'Dismiss notification');
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', function () {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    });
+    el.appendChild(closeBtn);
+
+    stack.appendChild(el);
+    setTimeout(function () {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, type === 'error' ? 7000 : 4500);
+  }
+
+  function showFlash(flash) {
+    var banner = $('flashBanner');
+    if (!flash || !flash.message) {
+      banner.hidden = true;
+      return;
+    }
+    banner.className = 'banner banner-' + (flash.type || 'info');
+    $('flashTitle').textContent = flash.title || 'Notice';
+    $('flashMessage').textContent = flash.message;
+    banner.hidden = false;
+  }
+
+  /* ========================================================================
+   * Google Apps Script RPC Wrapper
+   * ======================================================================== */
+
+  function callServer(fnName) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        reject(new Error('Pin2Canva must be opened as a deployed Google Apps Script Web App.'));
+        return;
+      }
+
+      var runner = google.script.run
+        .withSuccessHandler(function (res) {
+          if (res && res.ok) {
+            resolve(res.data);
+          } else if (res && res.error) {
+            var err = new Error(res.error.message || 'Server request failed.');
+            err.code = res.error.code || 'server_error';
+            err.status = res.error.status || 0;
+            err.retryable = Boolean(res.error.retryable);
+            reject(err);
+          } else {
+            reject(new Error('Unexpected empty response from server.'));
+          }
+        })
+        .withFailureHandler(function (failure) {
+          var msg = failure && failure.message ? failure.message : 'Unable to reach Pin2Canva backend.';
+          reject(new Error(msg));
+        });
+
+      runner[fnName].apply(runner, args);
+    });
+  }
+
+  /* ========================================================================
+   * Bootstrap & Connection Status
+   * ======================================================================== */
+
+  function init() {
+    bindEvents();
+
+    // Show server-injected OAuth callback flash notice if present
+    try {
+      var rawFlash = $('initialFlashData').textContent;
+      if (rawFlash && rawFlash.trim() && rawFlash.trim() !== 'null') {
+        showFlash(JSON.parse(rawFlash));
+      }
+    } catch (ignore) {
+      // Ignore malformed flash tag
+    }
+
+    bootstrap();
+  }
+
+  function bootstrap() {
+    callServer('getBootstrapState')
+      .then(function (data) {
+        state.redirectUri = data.redirectUri || state.redirectUri;
+        state.config = data.config || state.config;
+        state.connections = data.connections || state.connections;
+        state.duplicateStats = data.duplicateStats || { totalEntries: 0 };
+        state.history = Array.isArray(data.history) ? data.history : [];
+        state.activeJob = data.activeJob || null;
+
+        renderConnections();
+        renderDuplicateStats();
+        renderHistory();
+        renderTransferPanel();
+        renderResumeBanner();
+
+        // Live-verify if either provider has stored tokens so status is never stale
+        var needsVerify = state.connections.pinterest.connected || state.connections.canva.connected;
+        if (state.connections.pinterest.connected) {
+          loadBoards(false);
+        } else {
+          renderBoards();
+        }
+        if (needsVerify) {
+          verifyConnections(true);
+        }
+      })
+      .catch(function (err) {
+        showToast(err.message, 'error');
+        renderConnections();
+        renderBoards();
+      });
+  }
+
+  function verifyConnections(silent) {
+    var btn = $('btnVerifyConnections');
+    if (!silent) {
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner-inline"></span> Checking…';
+    }
+    return callServer('getConnectionStatus', true)
+      .then(function (data) {
+        var wasPinConnected = state.connections.pinterest.connected;
+        state.connections.pinterest = data.pinterest;
+        state.connections.canva = data.canva;
+        state.duplicateStats = data.duplicateStats || state.duplicateStats;
+
+        renderConnections();
+        renderDuplicateStats();
+
+        if (!wasPinConnected && data.pinterest.connected) {
+          loadBoards(false);
+        } else if (wasPinConnected && !data.pinterest.connected) {
+          state.boards = [];
+          state.activeBoard = null;
+          showGalleryView(false);
+          renderBoards();
+        }
+
+        if (!silent) {
+          showToast('Account connection statuses verified.', 'success');
+        }
+      })
+      .catch(function (err) {
+        if (!silent) showToast(err.message, 'error');
+      })
+      .finally(function () {
+        if (!silent) {
+          btn.disabled = false;
+          btn.innerHTML = '<svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg> Refresh Status';
+        }
+      });
+  }
+
+  /* ========================================================================
+   * Render: Connection Cards, Setup Modal, Duplicate Stats
+   * ======================================================================== */
+
+  function renderConnections() {
+    // Pinterest
+    var p = state.connections.pinterest || {};
+    var pPill = $('pinterestStatusPill');
+    var pText = $('pinterestStatusText');
+    var pDetail = $('pinterestAccountDetail');
+    var pMeta = $('pinterestMetaText');
+    var btnPinConnect = $('btnConnectPinterest');
+    var btnPinDisconnect = $('btnDisconnectPinterest');
+
+    if (!p.configured) {
+      pPill.className = 'status-pill status-warning';
+      pText.textContent = 'Credentials Needed';
+      pDetail.textContent = 'Add Pinterest keys in Script Properties';
+      pMeta.textContent = 'Required properties: PINTEREST_CLIENT_ID and PINTEREST_CLIENT_SECRET. Open Setup & Redirect URL for instructions.';
+      btnPinConnect.textContent = 'Configure Pinterest';
+      btnPinConnect.disabled = false;
+      btnPinDisconnect.hidden = true;
+    } else if (p.connected) {
+      pPill.className = 'status-pill status-connected';
+      pText.textContent = 'Connected';
+      pDetail.textContent = p.username ? ('@' + p.username + ' · ' + (p.env || 'production')) : ('Authorized (' + (p.env || 'production') + ')');
+      pMeta.textContent = 'Scopes granted: ' + (p.scope || 'boards:read, pins:read') + (p.expiresAt ? ' · Auto-refreshes before expiry' : '');
+      btnPinConnect.textContent = 'Reconnect';
+      btnPinConnect.className = 'btn btn-secondary btn-sm';
+      btnPinConnect.disabled = false;
+      btnPinDisconnect.hidden = false;
+    } else {
+      pPill.className = 'status-pill status-disconnected';
+      pText.textContent = 'Not Connected';
+      pDetail.textContent = p.error ? p.error : 'Authorize your personal Pinterest account';
+      pMeta.textContent = 'Requests minimum read-only scopes: boards:read and pins:read.';
+      btnPinConnect.textContent = 'Connect Pinterest';
+      btnPinConnect.className = 'btn btn-primary btn-sm';
+      btnPinConnect.disabled = false;
+      btnPinDisconnect.hidden = true;
+    }
+
+    // Canva
+    var c = state.connections.canva || {};
+    var cPill = $('canvaStatusPill');
+    var cText = $('canvaStatusText');
+    var cDetail = $('canvaAccountDetail');
+    var cMeta = $('canvaMetaText');
+    var btnCanvaConnect = $('btnConnectCanva');
+    var btnCanvaDisconnect = $('btnDisconnectCanva');
+
+    if (!c.configured) {
+      cPill.className = 'status-pill status-warning';
+      cText.textContent = 'Credentials Needed';
+      cDetail.textContent = 'Add Canva keys in Script Properties';
+      cMeta.textContent = 'Required properties: CANVA_CLIENT_ID and CANVA_CLIENT_SECRET. Open Setup & Redirect URL for instructions.';
+      btnCanvaConnect.textContent = 'Configure Canva';
+      btnCanvaConnect.disabled = false;
+      btnCanvaDisconnect.hidden = true;
+    } else if (c.connected) {
+      var missingScopes = c.hasAssetRead === false || c.hasAssetWrite === false;
+      cPill.className = missingScopes ? 'status-pill status-warning' : 'status-pill status-connected';
+      cText.textContent = missingScopes ? 'Missing Scopes' : 'Connected';
+      cDetail.textContent = c.displayName
+        ? c.displayName
+        : (c.userId ? ('Account ID: ' + c.userId) : 'Authorized Canva Account');
+      cMeta.textContent = missingScopes
+        ? 'Warning: token is missing asset:read or asset:write. Please reconnect after enabling both scopes.'
+        : 'Scopes granted: ' + (c.scope || 'asset:read asset:write') + ' · PKCE & single-use token rotation active';
+      btnCanvaConnect.textContent = 'Reconnect';
+      btnCanvaConnect.className = 'btn btn-secondary btn-sm';
+      btnCanvaConnect.disabled = false;
+      btnCanvaDisconnect.hidden = false;
+    } else {
+      cPill.className = 'status-pill status-disconnected';
+      cText.textContent = 'Not Connected';
+      cDetail.textContent = c.error ? c.error : 'Authorize your personal Canva account';
+      cMeta.textContent = 'Uses OAuth 2.0 with PKCE: requests asset:read and asset:write.';
+      btnCanvaConnect.textContent = 'Connect Canva';
+      btnCanvaConnect.className = 'btn btn-dark btn-sm';
+      btnCanvaConnect.disabled = false;
+      btnCanvaDisconnect.hidden = true;
+    }
+
+    updateTransferButtons();
+  }
+
+  function renderDuplicateStats() {
+    var count = (state.duplicateStats && state.duplicateStats.totalEntries) || 0;
+    $('duplicateCountValue').textContent = String(count);
+    $('setupDuplicateCount').textContent = String(count);
+  }
+
+  function openSetupModal() {
+    $('setupRedirectUri').textContent = state.redirectUri || '(Deploy as a Web App first to generate the /exec Redirect URI)';
+    var list = $('setupConfigList');
+    var rows = [
+      { label: 'PINTEREST_CLIENT_ID / SECRET', ok: state.config.pinterestConfigured, text: state.config.pinterestConfigured ? 'Configured' : 'Missing' },
+      { label: 'Pinterest Environment', ok: true, text: state.config.pinterestEnv || 'production' },
+      { label: 'Pinterest Scopes', ok: true, text: state.config.pinterestScopes || 'boards:read,pins:read' },
+      { label: 'CANVA_CLIENT_ID / SECRET', ok: state.config.canvaConfigured, text: state.config.canvaConfigured ? 'Configured' : 'Missing' },
+      { label: 'Canva Scopes', ok: true, text: state.config.canvaScopes || 'asset:read asset:write' }
+    ];
+
+    list.innerHTML = rows.map(function (r) {
+      var cls = r.ok ? 'status-connected' : 'status-warning';
+      return '<li><span>' + escapeHtml(r.label) + '</span><span class="status-pill ' + cls + '">' + escapeHtml(r.text) + '</span></li>';
+    }).join('');
+
+    renderDuplicateStats();
+    $('setupModal').hidden = false;
+  }
+
+  /* ========================================================================
+   * OAuth Connect & Disconnect Flows
+   * ======================================================================== */
+
+  function handleConnectClick(provider) {
+    var isConfigured = provider === 'pinterest'
+      ? state.connections.pinterest.configured
+      : state.connections.canva.configured;
+
+    if (!isConfigured) {
+      openSetupModal();
+      return;
+    }
+
+    var btn = provider === 'pinterest' ? $('btnConnectPinterest') : $('btnConnectCanva');
+    var originalLabel = btn.textContent;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-inline"></span> Preparing…';
+
+    callServer('startOAuthFlow', provider)
+      .then(function (data) {
+        var label = provider === 'pinterest' ? 'Pinterest' : 'Canva';
+        $('oauthModalTitle').textContent = 'Connect ' + label;
+        $('oauthModalDesc').textContent =
+          'Click Continue to securely sign in on ' + label + ' and approve Pin2Canva. After authorizing, you will be redirected straight back here.';
+        $('oauthModalRedirectUri').textContent = data.redirectUri || state.redirectUri;
+        $('oauthContinueLink').textContent = 'Continue to ' + label;
+        $('oauthContinueLink').href = safeUrl(data.authUrl) || '#';
+        $('oauthNewTabLink').href = safeUrl(data.authUrl) || '#';
+        $('oauthModal').hidden = false;
+      })
+      .catch(function (err) {
+        showToast(err.message, 'error');
+      })
+      .finally(function () {
+        btn.disabled = false;
+        btn.textContent = originalLabel;
+      });
+  }
+
+  function handleDisconnectClick(provider) {
+    var label = provider === 'pinterest' ? 'Pinterest' : 'Canva';
+    if (!window.confirm('Disconnect your ' + label + ' account and remove stored OAuth tokens from Script Properties?')) {
+      return;
+    }
+
+    var btn = provider === 'pinterest' ? $('btnDisconnectPinterest') : $('btnDisconnectCanva');
+    btn.disabled = true;
+
+    callServer('disconnectAccount', provider)
+      .then(function (res) {
+        if (provider === 'pinterest') {
+          state.connections.pinterest = Object.assign({}, state.connections.pinterest, { connected: false, username: '' });
+          state.boards = [];
+          state.boardsBookmark = null;
+          state.boardsHasMore = false;
+          state.activeBoard = null;
+          state.pins = [];
+          state.selectedPins.clear();
+          showGalleryView(false);
+          renderBoards();
+        } else {
+          state.connections.canva = Object.assign({}, state.connections.canva, { connected: false, userId: '', displayName: '' });
+        }
+        renderConnections();
+        showToast(res.note || (label + ' disconnected.'), 'success');
+      })
+      .catch(function (err) {
+        showToast(err.message, 'error');
+      })
+      .finally(function () {
+        btn.disabled = false;
+      });
+  }
+
+  /* ========================================================================
+   * Pinterest Boards Loading & Rendering
+   * ======================================================================== */
+
+  function loadBoards(append) {
+    if (state.boardsLoading) return;
+    state.boardsLoading = true;
+    state.boardsError = '';
+
+    var loadBtn = $('btnLoadMoreBoards');
+    if (append) {
+      loadBtn.disabled = true;
+      loadBtn.textContent = 'Loading…';
+    } else {
+      renderBoards();
+    }
+
+    var bookmark = append ? state.boardsBookmark : null;
+
+    callServer('getPinterestBoards', bookmark, 25)
+      .then(function (data) {
+        var newBoards = Array.isArray(data.boards) ? data.boards : [];
+        if (append) {
+          var existingIds = {};
+          state.boards.forEach(function (b) { existingIds[b.id] = true; });
+          newBoards.forEach(function (b) {
+            if (!existingIds[b.id]) state.boards.push(b);
+          });
+        } else {
+          state.boards = newBoards;
+        }
+        state.boardsBookmark = data.bookmark || null;
+        state.boardsHasMore = Boolean(data.hasMore);
+      })
+      .catch(function (err) {
+        state.boardsError = err.message;
+        if (err.status === 401) {
+          verifyConnections(true);
+        }
+        showToast(err.message, 'error');
+      })
+      .finally(function () {
+        state.boardsLoading = false;
+        loadBtn.disabled = false;
+        loadBtn.textContent = 'Load More Boards';
+        renderBoards();
+      });
+  }
+
+  function renderBoards() {
+    var container = $('boardsContainer');
+    var subtitle = $('boardsSubtitle');
+    var searchInput = $('boardSearchInput');
+    var refreshBtn = $('btnRefreshBoards');
+    var loadMoreWrap = $('boardsLoadMoreWrap');
+
+    var p = state.connections.pinterest || {};
+    if (!p.connected) {
+      searchInput.hidden = true;
+      refreshBtn.hidden = true;
+      loadMoreWrap.hidden = true;
+      subtitle.textContent = p.configured
+        ? 'Connect your Pinterest account above to browse your boards.'
+        : 'Add your Pinterest API credentials in Script Properties to get started.';
+
+      container.innerHTML =
+        '<div class="state-card">' +
+          '<h3>Pinterest is not connected yet</h3>' +
+          '<p>Once you connect your personal Pinterest account, all of your accessible boards and pins will appear here automatically—no sample or placeholder data.</p>' +
+          (p.configured
+            ? '<button type="button" class="btn btn-primary" data-action="connect-pinterest">Connect Pinterest</button>'
+            : '<button type="button" class="btn btn-secondary" data-action="open-setup">View Setup Instructions</button>') +
+        '</div>';
+      return;
+    }
+
+    searchInput.hidden = false;
+    refreshBtn.hidden = false;
+
+    if (state.boardsLoading && state.boards.length === 0) {
+      subtitle.textContent = 'Loading boards from Pinterest…';
+      loadMoreWrap.hidden = true;
+      container.innerHTML = renderBoardSkeletons(6);
+      return;
+    }
+
+    if (state.boardsError && state.boards.length === 0) {
+      subtitle.textContent = 'Could not load boards.';
+      loadMoreWrap.hidden = true;
+      container.innerHTML =
+        '<div class="state-card">' +
+          '<h3>Unable to load Pinterest boards</h3>' +
+          '<p>' + escapeHtml(state.boardsError) + '</p>' +
+          '<button type="button" class="btn btn-secondary" data-action="retry-boards">Try Again</button>' +
+        '</div>';
+      return;
+    }
+
+    var query = state.boardSearch.trim().toLowerCase();
+    var filtered = query
+      ? state.boards.filter(function (b) {
+          return (b.name || '').toLowerCase().indexOf(query) !== -1 ||
+            (b.description || '').toLowerCase().indexOf(query) !== -1;
+        })
+      : state.boards;
+
+    subtitle.textContent = state.boards.length === 0
+      ? 'No boards found on this Pinterest account.'
+      : (filtered.length + ' of ' + state.boards.length + ' loaded board' + (state.boards.length === 1 ? '' : 's') + (state.boardsHasMore ? ' (more available)' : ''));
+
+    loadMoreWrap.hidden = !state.boardsHasMore;
+
+    if (filtered.length === 0) {
+      container.innerHTML =
+        '<div class="state-card">' +
+          '<h3>' + (query ? 'No matching boards' : 'No boards available') + '</h3>' +
+          '<p>' + (query
+            ? 'No loaded boards match "' + escapeHtml(query) + '". Try clearing the filter or loading more boards.'
+            : 'Pinterest returned zero boards for this account. Create a board in Pinterest (or check Sandbox vs Production environment in Setup).') + '</p>' +
+        '</div>';
+      return;
+    }
+
+    var canvaReady = Boolean(state.connections.canva && state.connections.canva.connected);
+
+    var html = '<div class="boards-grid">' + filtered.map(function (b) {
+      var coverHtml = buildBoardCoverHtml(b);
+      var pinCountText = typeof b.pinCount === 'number'
+        ? (b.pinCount + ' pin' + (b.pinCount === 1 ? '' : 's'))
+        : 'Pin count unavailable';
+      var privacyBadge = (b.privacy && b.privacy !== 'PUBLIC')
+        ? '<span class="board-privacy-badge">' + escapeHtml(b.privacy) + '</span>'
+        : '';
+      return (
+        '<article class="board-card" data-board-id="' + escapeHtml(b.id) + '">' +
+          '<div class="board-cover" data-action="open-board" data-board-id="' + escapeHtml(b.id) + '">' +
+            coverHtml +
+            privacyBadge +
+          '</div>' +
+          '<div class="board-body">' +
+            '<h3 class="board-title" data-action="open-board" data-board-id="' + escapeHtml(b.id) + '">' + escapeHtml(b.name) + '</h3>' +
+            (b.description ? '<p class="board-desc">' + escapeHtml(b.description) + '</p>' : '') +
+            '<p class="board-meta-row">' + escapeHtml(pinCountText) + '</p>' +
+            '<div class="board-actions">' +
+              '<button type="button" class="btn btn-dark btn-sm btn-open" data-action="open-board" data-board-id="' + escapeHtml(b.id) + '">Open Board</button>' +
+              '<button type="button" class="btn btn-secondary btn-sm" data-action="transfer-board-quick" data-board-id="' + escapeHtml(b.id) + '"' + (canvaReady ? '' : ' title="Connect Canva first"') + '>Transfer All</button>' +
+            '</div>' +
+          '</div>' +
+        '</article>'
+      );
+    }).join('') + '</div>';
+
+    container.innerHTML = html;
+  }
+
+  function buildBoardCoverHtml(board) {
+    var cover = safeUrl(board.coverUrl);
+    if (cover) {
+      return '<img src="' + escapeHtml(cover) + '" alt="' + escapeHtml(board.name) + '" loading="lazy">';
+    }
+    var thumbs = (board.thumbnailUrls || []).map(safeUrl).filter(Boolean);
+    if (thumbs.length >= 2) {
+      var cells = [];
+      for (var i = 0; i < Math.min(thumbs.length, 4); i++) {
+        cells.push('<img src="' + escapeHtml(thumbs[i]) + '" alt="" loading="lazy">');
+      }
+      return '<div class="board-mosaic">' + cells.join('') + '</div>';
+    }
+    var initial = (board.name || 'B').trim().charAt(0).toUpperCase();
+    return '<div class="board-cover-placeholder">' + escapeHtml(initial) + '</div>';
+  }
+
+  function renderBoardSkeletons(count) {
+    var cards = [];
+    for (var i = 0; i < count; i++) {
+      cards.push(
+        '<div class="skeleton-card">' +
+          '<div class="skeleton-shimmer" style="aspect-ratio:4/3;"></div>' +
+          '<div style="padding:16px 18px;">' +
+            '<div class="skeleton-shimmer" style="height:18px;width:72%;border-radius:6px;margin-bottom:10px;"></div>' +
+            '<div class="skeleton-shimmer" style="height:12px;width:45%;border-radius:6px;"></div>' +
+          '</div>' +
+        '</div>'
+      );
+    }
+    return '<div class="skeleton-grid">' + cards.join('') + '</div>';
+  }
+
+  /* ========================================================================
+   * Active Board Pins Gallery & Cross-Page Selection
+   * ======================================================================== */
+
+  function showGalleryView(open) {
+    $('boardsSection').hidden = open;
+    $('gallerySection').hidden = !open;
+  }
+
+  function openBoard(boardId) {
+    var board = state.boards.find(function (b) { return b.id === String(boardId); });
+    if (!board) return;
+
+    // Reset selection when switching to a different board
+    if (!state.activeBoard || state.activeBoard.id !== board.id) {
+      state.selectedPins.clear();
+    }
+
+    state.activeBoard = board;
+    state.pins = [];
+    state.pinsBookmark = null;
+    state.pinsHasMore = false;
+    state.pinsError = '';
+
+    $('galleryBoardTitle').textContent = board.name;
+    $('galleryBoardMeta').textContent = (board.description ? board.description + ' · ' : '') +
+      (typeof board.pinCount === 'number' ? board.pinCount + ' pins total' : 'Loading pins…');
+
+    showGalleryView(true);
+    updateSelectionUI();
+    loadPins(false);
+    window.scrollTo({ top: Math.max(0, $('gallerySection').offsetTop - 80), behavior: 'smooth' });
+  }
+
+  function loadPins(append) {
+    if (!state.activeBoard || state.pinsLoading) return;
+    state.pinsLoading = true;
+    state.pinsError = '';
+
+    var loadBtn = $('btnLoadMorePins');
+    if (append) {
+      loadBtn.disabled = true;
+      loadBtn.textContent = 'Loading more pins…';
+    } else {
+      renderPins();
+    }
+
+    var bookmark = append ? state.pinsBookmark : null;
+
+    callServer('getBoardPins', state.activeBoard.id, bookmark, 50)
+      .then(function (data) {
+        var newPins = Array.isArray(data.pins) ? data.pins : [];
+        if (append) {
+          var seen = {};
+          state.pins.forEach(function (p) { seen[p.id] = true; });
+          newPins.forEach(function (p) {
+            if (!seen[p.id]) state.pins.push(p);
+          });
+        } else {
+          state.pins = newPins;
+        }
+        state.pinsBookmark = data.bookmark || null;
+        state.pinsHasMore = Boolean(data.hasMore);
+      })
+      .catch(function (err) {
+        state.pinsError = err.message;
+        if (err.status === 401) verifyConnections(true);
+        showToast(err.message, 'error');
+      })
+      .finally(function () {
+        state.pinsLoading = false;
+        loadBtn.disabled = false;
+        loadBtn.textContent = 'Load More Pins';
+        renderPins();
+        updateSelectionUI();
+      });
+  }
+
+  function renderPins() {
+    var container = $('pinsContainer');
+    var loadMoreWrap = $('pinsLoadMoreWrap');
+
+    if (state.pinsLoading && state.pins.length === 0) {
+      loadMoreWrap.hidden = true;
+      container.innerHTML =
+        '<div class="state-card">' +
+          '<div class="spinner"></div>' +
+          '<h3>Loading pins…</h3>' +
+          '<p>Fetching the latest images from Pinterest API v5.</p>' +
+        '</div>';
+      return;
+    }
+
+    if (state.pinsError && state.pins.length === 0) {
+      loadMoreWrap.hidden = true;
+      container.innerHTML =
+        '<div class="state-card">' +
+          '<h3>Unable to load pins</h3>' +
+          '<p>' + escapeHtml(state.pinsError) + '</p>' +
+          '<button type="button" class="btn btn-secondary" data-action="retry-pins">Try Again</button>' +
+        '</div>';
+      return;
+    }
+
+    if (state.pins.length === 0) {
+      loadMoreWrap.hidden = true;
+      container.innerHTML =
+        '<div class="state-card">' +
+          '<h3>This board is empty</h3>' +
+          '<p>Pinterest returned no pins for this board. Save some image pins to it and click Refresh Pins.</p>' +
+        '</div>';
+      return;
+    }
+
+    loadMoreWrap.hidden = !state.pinsHasMore;
+
+    var metaParts = [];
+    if (state.activeBoard && state.activeBoard.description) metaParts.push(state.activeBoard.description);
+    metaParts.push(state.pins.length + ' pin' + (state.pins.length === 1 ? '' : 's') + ' loaded' + (state.pinsHasMore ? ' · more pages available' : ''));
+    $('galleryBoardMeta').textContent = metaParts.join(' · ');
+
+    var checkSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+
+    var html = '<div class="masonry-grid">' + state.pins.map(function (p) {
+      var preview = safeUrl(p.previewUrl || p.imageUrl);
+      var selected = state.selectedPins.has(p.id);
+      var nonTransferable = !p.isTransferable;
+      var classes = 'pin-card' + (selected ? ' is-selected' : '') + (nonTransferable ? ' is-non-transferable' : '');
+      var dims = (p.width && p.height) ? (p.width + ' × ' + p.height + ' px') : '';
+      var badge = '';
+      if (p.isVideo) {
+        badge = '<span class="pin-tag pin-tag-video">Video · skipped</span>';
+      } else if (p.alreadyTransferred) {
+        badge = '<span class="pin-tag pin-tag-dup">Already in Canva</span>';
+      }
+
+      return (
+        '<article class="' + classes + '" data-pin-id="' + escapeHtml(p.id) + '" role="checkbox" aria-checked="' + (selected ? 'true' : 'false') + '" tabindex="' + (nonTransferable ? '-1' : '0') + '">' +
+          '<div class="pin-image-wrap">' +
+            (preview
+              ? '<img src="' + escapeHtml(preview) + '" alt="' + escapeHtml(p.title || p.description || 'Pinterest pin') + '" loading="lazy">'
+              : '<div style="aspect-ratio:1/1;display:flex;align-items:center;justify-content:center;color:var(--ink-muted);font-size:13px;">No preview</div>') +
+            '<div class="pin-image-overlay"></div>' +
+            (nonTransferable ? '' : '<div class="pin-checkbox-wrap" aria-hidden="true">' + checkSvg + '</div>') +
+            badge +
+          '</div>' +
+          ((p.title || dims) ? (
+            '<div class="pin-caption">' +
+              (p.title ? '<p class="pin-title">' + escapeHtml(p.title) + '</p>' : '') +
+              (dims ? '<p class="pin-dims">' + escapeHtml(dims) + '</p>' : '') +
+            '</div>'
+          ) : '') +
+        '</article>'
+      );
+    }).join('') + '</div>';
+
+    container.innerHTML = html;
+  }
+
+  function togglePinSelection(pinId) {
+    var pin = state.pins.find(function (p) { return p.id === String(pinId); });
+    if (!pin || !pin.isTransferable) return;
+
+    if (state.selectedPins.has(pin.id)) {
+      state.selectedPins.delete(pin.id);
+    } else {
+      state.selectedPins.set(pin.id, pin);
+    }
+
+    // Update just the card DOM for crisp instant feedback
+    var card = document.querySelector('.pin-card[data-pin-id="' + cssEscapeId(pin.id) + '"]');
+    if (card) {
+      var isSel = state.selectedPins.has(pin.id);
+      card.classList.toggle('is-selected', isSel);
+      card.setAttribute('aria-checked', isSel ? 'true' : 'false');
+    }
+
+    updateSelectionUI();
+  }
+
+  function cssEscapeId(id) {
+    return String(id).replace(/[^a-zA-Z0-9_-]/g, '');
+  }
+
+  function selectAllLoaded() {
+    var added = 0;
+    state.pins.forEach(function (p) {
+      if (p.isTransferable && !state.selectedPins.has(p.id)) {
+        state.selectedPins.set(p.id, p);
+        added++;
+      }
+    });
+    renderPins();
+    updateSelectionUI();
+    showToast(added > 0 ? ('Selected ' + added + ' pin' + (added === 1 ? '' : 's') + '.') : 'All loaded image pins are already selected.');
+  }
+
+  function deselectAll() {
+    state.selectedPins.clear();
+    renderPins();
+    updateSelectionUI();
+  }
+
+  function updateSelectionUI() {
+    var count = state.selectedPins.size;
+    var counter = $('selectedCounter');
+    counter.textContent = count + ' selected';
+    counter.classList.toggle('has-selection', count > 0);
+    updateTransferButtons();
+  }
+
+  function updateTransferButtons() {
+    var canvaReady = Boolean(state.connections.canva && state.connections.canva.connected);
+    var pinReady = Boolean(state.connections.pinterest && state.connections.pinterest.connected);
+    var count = state.selectedPins.size;
+
+    $('btnTransferSelected').disabled = count === 0 || !canvaReady || !pinReady || state.isStepping;
+    $('btnTransferSelected').textContent = count > 0 ? ('Transfer Selected (' + count + ')') : 'Transfer Selected';
+    $('btnTransferEntireBoard').disabled = !state.activeBoard || !canvaReady || !pinReady || state.isStepping;
+  }
+
+  /* ========================================================================
+   * Transfer Orchestration (Mode A: Entire Board, Mode B: Selected Pins)
+   * ======================================================================== */
+
+  function startSelectedTransfer() {
+    if (!ensureCanvaReady()) return;
+    if (state.selectedPins.size === 0) {
+      showToast('Select at least one image pin to transfer.', 'warning');
+      return;
+    }
+
+    var skipDuplicates = $('chkSkipDuplicates').checked;
+    var pinsPayload = [];
+    state.selectedPins.forEach(function (p) {
+      pinsPayload.push({
+        id: p.id,
+        boardId: p.boardId || (state.activeBoard ? state.activeBoard.id : ''),
+        title: p.title || p.description || '',
+        imageUrl: p.imageUrl,
+        previewUrl: p.previewUrl || p.imageUrl,
+        mediaType: p.mediaType,
+        isVideo: p.isVideo
+      });
+    });
+
+    beginTransferJob({
+      mode: 'selected_pins',
+      boardId: state.activeBoard ? state.activeBoard.id : '',
+      boardName: state.activeBoard ? state.activeBoard.name : 'Selected Pins',
+      skipDuplicates: skipDuplicates,
+      allowBinaryFallback: true,
+      pins: pinsPayload
+    });
+  }
+
+  function startEntireBoardTransfer(board) {
+    if (!ensureCanvaReady()) return;
+    if (!board || !board.id) return;
+
+    var skipDuplicates = $('chkSkipDuplicates') ? $('chkSkipDuplicates').checked : true;
+    var msg = 'Transfer all available image pins from "' + board.name + '" to your Canva Uploads?';
+    if (!skipDuplicates) {
+      msg += '\n\nNote: "Skip duplicates" is turned OFF, so previously uploaded pins will be uploaded again.';
+    }
+    if (!window.confirm(msg)) return;
+
+    beginTransferJob({
+      mode: 'entire_board',
+      boardId: board.id,
+      boardName: board.name,
+      skipDuplicates: skipDuplicates,
+      allowBinaryFallback: true
+    });
+  }
+
+  function ensureCanvaReady() {
+    if (!state.connections.pinterest.connected) {
+      showToast('Please connect your Pinterest account first.', 'warning');
+      return false;
+    }
+    if (!state.connections.canva.connected) {
+      showToast('Please connect your Canva account before transferring images.', 'warning');
+      return false;
+    }
+    if (state.connections.canva.hasAssetRead === false || state.connections.canva.hasAssetWrite === false) {
+      showToast('Your Canva token is missing asset:read or asset:write scope. Please reconnect Canva.', 'error');
+      return false;
+    }
+    return true;
+  }
+
+  function beginTransferJob(request) {
+    callServer('createTransferJob', request)
+      .then(function (job) {
+        state.activeJob = job;
+        state.transferFilter = 'all';
+        renderTransferPanel();
+        renderResumeBanner();
+        $('transferPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+        if (job.phase === 'collecting' || job.phase === 'transferring') {
+          runTransferLoop(job.jobId);
+        } else {
+          refreshAfterTransfer();
+        }
+      })
+      .catch(function (err) {
+        showToast(err.message, 'error');
+      });
+  }
+
+  function runTransferLoop(jobId) {
+    if (state.isStepping) return;
+    state.isStepping = true;
+    updateTransferButtons();
+    renderTransferPanel();
+    renderResumeBanner();
+
+    function nextStep(consecutiveErrors) {
+      callServer('stepTransferJob', jobId)
+        .then(function (job) {
+          state.activeJob = job;
+          renderTransferPanel();
+          renderResumeBanner();
+
+          if (job.phase === 'collecting' || job.phase === 'transferring') {
+            setTimeout(function () { nextStep(0); }, 250);
+          } else {
+            state.isStepping = false;
+            updateTransferButtons();
+            refreshAfterTransfer();
+
+            if (job.phase === 'done') {
+              var s = job.summary || {};
+              showToast(
+                'Transfer finished: ' + (s.completed || 0) + ' uploaded' +
+                (s.skipped ? (', ' + s.skipped + ' skipped') : '') +
+                (s.failed ? (', ' + s.failed + ' failed') : '') + '.',
+                s.failed > 0 && s.completed === 0 ? 'error' : (s.failed > 0 ? 'warning' : 'success')
+              );
+            } else if (job.phase === 'cancelled') {
+              showToast('Transfer cancelled. Completed uploads remain saved in Canva.', 'warning');
+            } else if (job.phase === 'paused') {
+              showToast('Transfer paused: ' + (job.lastError || 'Check account connections and click Resume.'), 'error');
+              verifyConnections(true);
+            }
+          }
+        })
+        .catch(function (err) {
+          var tries = consecutiveErrors + 1;
+          if (err.code === 'job_busy' && tries <= 5) {
+            setTimeout(function () { nextStep(tries); }, 2000);
+            return;
+          }
+          if (err.retryable && tries <= 3) {
+            setTimeout(function () { nextStep(tries); }, 3000 * tries);
+            return;
+          }
+          state.isStepping = false;
+          updateTransferButtons();
+          showToast('Transfer paused: ' + err.message, 'error');
+          renderTransferPanel();
+          renderResumeBanner();
+        });
+    }
+
+    nextStep(0);
+  }
+
+  function cancelActiveTransfer() {
+    if (!state.activeJob) return;
+    $('btnCancelTransfer').disabled = true;
+    callServer('cancelTransferJob', state.activeJob.jobId)
+      .then(function (job) {
+        state.activeJob = job;
+        renderTransferPanel();
+        renderResumeBanner();
+        showToast('Stopping transfer. Queued items will not be submitted.');
+      })
+      .catch(function (err) {
+        showToast(err.message, 'error');
+      })
+      .finally(function () {
+        $('btnCancelTransfer').disabled = false;
+      });
+  }
+
+  function retryFailedItems() {
+    if (!state.activeJob) return;
+    callServer('retryFailedTransferItems', state.activeJob.jobId)
+      .then(function (job) {
+        state.activeJob = job;
+        renderTransferPanel();
+        runTransferLoop(job.jobId);
+      })
+      .catch(function (err) {
+        showToast(err.message, 'error');
+      });
+  }
+
+  function dismissTransfer() {
+    callServer('dismissTransferJob')
+      .then(function () {
+        state.activeJob = null;
+        renderTransferPanel();
+        renderResumeBanner();
+      })
+      .catch(function (err) {
+        showToast(err.message, 'error');
+      });
+  }
+
+  function refreshAfterTransfer() {
+    callServer('getTransferJobStatus')
+      .then(function (data) {
+        state.duplicateStats = data.duplicateStats || state.duplicateStats;
+        state.history = Array.isArray(data.history) ? data.history : state.history;
+        renderDuplicateStats();
+        renderHistory();
+
+        // Annotate currently loaded pins with newly confirmed Canva asset IDs
+        if (state.activeJob && Array.isArray(state.activeJob.items) && state.pins.length > 0) {
+          var completedMap = {};
+          state.activeJob.items.forEach(function (it) {
+            if (it.status === 'completed' && it.assetId) {
+              completedMap[it.id] = it.assetId;
+            }
+          });
+          var changed = false;
+          state.pins.forEach(function (p) {
+            if (completedMap[p.id] && !p.alreadyTransferred) {
+              p.alreadyTransferred = true;
+              p.canvaAssetId = completedMap[p.id];
+              changed = true;
+            }
+          });
+          if (changed) renderPins();
+        }
+      })
+      .catch(function () {});
+  }
+
+  /* ========================================================================
+   * Render: Resume Banner, Transfer Panel, History
+   * ======================================================================== */
+
+  function renderResumeBanner() {
+    var job = state.activeJob;
+    var banner = $('resumeBanner');
+    if (!job || state.isStepping || (job.phase !== 'collecting' && job.phase !== 'transferring' && job.phase !== 'paused')) {
+      banner.hidden = true;
+      return;
+    }
+    var s = job.summary || {};
+    $('resumeBannerTitle').textContent = job.phase === 'paused'
+      ? 'Transfer Paused — ' + (job.boardName || 'Selection')
+      : 'Unfinished Transfer Found — ' + (job.boardName || 'Selection');
+    $('resumeBannerText').textContent = (job.lastError ? job.lastError + ' · ' : '') +
+      (s.completed || 0) + ' completed, ' + (s.waiting || 0) + ' waiting, ' + (s.processing || 0) + ' processing.';
+    banner.hidden = false;
+  }
+
+  function renderTransferPanel() {
+    var job = state.activeJob;
+    var panel = $('transferPanel');
+    if (!job) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+
+    var s = job.summary || { total: 0, completed: 0, processing: 0, waiting: 0, skipped: 0, failed: 0, percent: 0, retryableFailed: 0 };
+    var modeLabel = job.mode === 'entire_board' ? 'Entire Board' : 'Selected Pins';
+    $('transferPanelTitle').textContent = (job.boardName || 'Transfer') + ' · ' + modeLabel;
+
+    var phasePill = $('transferPhasePill');
+    var phaseText = $('transferPhaseText');
+    var subText = '';
+
+    if (job.phase === 'collecting') {
+      phasePill.className = 'status-pill status-processing';
+      phaseText.textContent = 'Scanning Board';
+      subText = 'Collecting pins from Pinterest (page ' + (job.pagesCollected || 0) + ' scanned, ' + s.total + ' found so far)…';
+    } else if (job.phase === 'transferring') {
+      phasePill.className = 'status-pill ' + (job.cancelRequested ? 'status-warning' : 'status-uploading');
+      phaseText.textContent = job.cancelRequested ? 'Cancelling…' : (state.isStepping ? 'Transferring' : 'Ready to Resume');
+      subText = job.cancelRequested
+        ? 'Waiting for already-submitted Canva upload jobs to settle…'
+        : 'Uploading via Canva Connect API URL upload (with server-side fallback if needed).';
+    } else if (job.phase === 'paused') {
+      phasePill.className = 'status-pill status-warning';
+      phaseText.textContent = 'Paused';
+      subText = job.lastError || 'Transfer paused. Resolve the issue above and click Resume.';
+    } else if (job.phase === 'cancelled') {
+      phasePill.className = 'status-pill status-skipped';
+      phaseText.textContent = 'Cancelled';
+      subText = 'Stopped before finishing. Already-completed uploads remain in your Canva Uploads.';
+    } else {
+      phasePill.className = s.failed > 0 ? 'status-pill status-warning' : 'status-pill status-completed';
+      phaseText.textContent = s.failed > 0 ? 'Finished with Errors' : 'Completed';
+      subText = job.truncatedByLimit
+        ? 'Reached the 400-pin single-job safety limit. Remaining pins can be transferred in a second run.'
+        : 'All transfer items have settled with verified Canva statuses.';
+    }
+
+    $('transferPanelSubtitle').textContent = subText;
+
+    // Progress bar
+    var pct = job.phase === 'collecting' ? 8 : (s.percent || 0);
+    var fill = $('transferProgressFill');
+    fill.style.width = pct + '%';
+    fill.classList.toggle('is-done', job.phase === 'done' && s.failed === 0);
+    $('transferProgressTrack').setAttribute('aria-valuenow', String(pct));
+
+    // Counters
+    $('statTotal').textContent = String(s.total || 0);
+    $('statCompleted').textContent = String(s.completed || 0);
+    $('statProcessing').textContent = String(s.processing || 0);
+    $('statWaiting').textContent = String(s.waiting || 0);
+    $('statSkipped').textContent = String(s.skipped || 0);
+    $('statFailed').textContent = String(s.failed || 0);
+
+    // Buttons
+    var isActivePhase = job.phase === 'collecting' || job.phase === 'transferring';
+    $('btnCancelTransfer').hidden = !isActivePhase || Boolean(job.cancelRequested);
+    $('btnResumeJobPanel').hidden = !(job.phase === 'paused' || (isActivePhase && !state.isStepping));
+    $('btnRetryFailed').hidden = !((job.phase === 'done' || job.phase === 'cancelled') && s.retryableFailed > 0);
+    $('btnDismissTransfer').hidden = isActivePhase && state.isStepping;
+
+    // Final summary box
+    var summaryBox = $('transferSummaryBox');
+    var failedItems = (job.items || []).filter(function (it) { return it.status === 'failed'; });
+    if (job.phase === 'done' || job.phase === 'cancelled') {
+      summaryBox.hidden = false;
+      $('transferSummaryHeading').textContent = job.phase === 'cancelled' ? 'Cancelled Transfer Summary' : 'Transfer Summary';
+      $('transferSummaryText').textContent =
+        'Total images: ' + (s.total || 0) +
+        ' · Successfully transferred: ' + (s.completed || 0) +
+        ' · Skipped duplicates: ' + (s.skipped || 0) +
+        ' · Failed transfers: ' + (s.failed || 0) + '.';
+
+      var failedList = $('failedSummaryList');
+      if (failedItems.length > 0) {
+        failedList.hidden = false;
+        failedList.innerHTML = failedItems.map(function (it) {
+          return '<li><strong>' + escapeHtml(it.title || ('Pin ' + it.id)) + ':</strong> ' +
+            escapeHtml(it.errorMessage || 'Upload failed.') + '</li>';
+        }).join('');
+      } else {
+        failedList.hidden = true;
+      }
+    } else {
+      summaryBox.hidden = true;
+    }
+
+    // Filter chips state
+    var chips = document.querySelectorAll('#transferFilterRow .filter-chip');
+    chips.forEach(function (ch) {
+      ch.classList.toggle('is-active', ch.getAttribute('data-filter') === state.transferFilter);
+    });
+
+    // Render item rows
+    var items = job.items || [];
+    if (state.transferFilter !== 'all') {
+      items = items.filter(function (it) { return it.status === state.transferFilter; });
+    }
+
+    var listEl = $('transferItemsList');
+    if (items.length === 0) {
+      listEl.innerHTML = '<div style="padding:20px;text-align:center;color:var(--ink-muted);font-size:13.5px;">' +
+        (job.phase === 'collecting' ? 'Scanning board pins…' : 'No items match this filter.') + '</div>';
+      return;
+    }
+
+    var statusLabels = {
+      waiting: 'Waiting',
+      uploading: 'Uploading',
+      processing: 'Processing',
+      completed: 'Completed',
+      failed: 'Failed',
+      skipped: 'Skipped'
+    };
+
+    listEl.innerHTML = items.map(function (it) {
+      var thumb = safeUrl(it.previewUrl);
+      var label = statusLabels[it.status] || it.status;
+      var detailText = '';
+      var detailClass = 'tx-detail';
+
+      if (it.status === 'completed') {
+        detailText = 'Confirmed in Canva · Asset ID: ' + (it.assetId || '—') + (it.uploadMethod === 'binary' ? ' (via fallback upload)' : '');
+      } else if (it.status === 'failed') {
+        detailText = it.errorMessage || 'Transfer failed.';
+        detailClass = 'tx-detail is-error';
+      } else if (it.status === 'skipped') {
+        detailText = it.errorMessage || 'Already in Canva (skipped duplicate).';
+      } else if (it.status === 'processing') {
+        detailText = 'Verifying upload job status in Canva…';
+      } else if (it.status === 'uploading') {
+        detailText = it.uploadMethod === 'binary' ? 'Sending via server-side fallback…' : 'Submitting URL to Canva…';
+      } else {
+        detailText = it.errorMessage || (it.isDuplicate ? 'Duplicate (will re-upload)' : 'Queued for upload');
+      }
+
+      return (
+        '<div class="tx-row">' +
+          (thumb ? '<img class="tx-thumb" src="' + escapeHtml(thumb) + '" alt="" loading="lazy">' : '<div class="tx-thumb"></div>') +
+          '<div class="tx-info">' +
+            '<div class="tx-name">' + escapeHtml(it.title || ('Pin ' + it.id)) + '</div>' +
+            '<div class="' + detailClass + '">' + escapeHtml(detailText) + '</div>' +
+          '</div>' +
+          '<span class="status-pill status-' + escapeHtml(it.status) + '">' +
+            '<span class="status-dot"></span>' +
+            escapeHtml(label) +
+          '</span>' +
+        '</div>'
+      );
+    }).join('');
+  }
+
+  function renderHistory() {
+    var sec = $('historySection');
+    var list = state.history || [];
+    if (list.length === 0) {
+      sec.hidden = true;
+      return;
+    }
+    sec.hidden = false;
+    $('historyCount').textContent = String(list.length);
+
+    $('historyTableBody').innerHTML = list.map(function (h) {
+      var modeLabel = h.mode === 'entire_board' ? 'Entire board' : 'Selected pins';
+      var phaseCls = h.phase === 'done' && !h.failed ? 'status-completed' : (h.failed ? 'status-warning' : 'status-skipped');
+      return (
+        '<tr>' +
+          '<td>' + escapeHtml(formatDate(h.completedAt || h.createdAt)) + '</td>' +
+          '<td><strong>' + escapeHtml(h.boardName || 'Untitled') + '</strong> <span style="color:var(--ink-muted);">· ' + escapeHtml(modeLabel) + '</span></td>' +
+          '<td><span class="status-pill ' + phaseCls + '">' + escapeHtml(h.phase || 'done') + '</span></td>' +
+          '<td>' + escapeHtml(String(h.total || 0)) + '</td>' +
+          '<td>' + escapeHtml(String(h.completed || 0)) + '</td>' +
+          '<td>' + escapeHtml(String(h.skipped || 0)) + '</td>' +
+          '<td>' + escapeHtml(String(h.failed || 0)) + '</td>' +
+        '</tr>'
+      );
+    }).join('');
+  }
+
+  /* ========================================================================
+   * Event Binding
+   * ======================================================================== */
+
+  function bindEvents() {
+    $('btnHomeBrand').addEventListener('click', function () {
+      showGalleryView(false);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+
+    $('btnVerifyConnections').addEventListener('click', function () {
+      verifyConnections(false);
+    });
+
+    $('btnOpenSetup').addEventListener('click', openSetupModal);
+    $('btnDismissFlash').addEventListener('click', function () {
+      $('flashBanner').hidden = true;
+    });
+
+    // Account buttons
+    $('btnConnectPinterest').addEventListener('click', function () { handleConnectClick('pinterest'); });
+    $('btnConnectCanva').addEventListener('click', function () { handleConnectClick('canva'); });
+    $('btnDisconnectPinterest').addEventListener('click', function () { handleDisconnectClick('pinterest'); });
+    $('btnDisconnectCanva').addEventListener('click', function () { handleDisconnectClick('canva'); });
+
+    // Boards
+    $('btnRefreshBoards').addEventListener('click', function () { loadBoards(false); });
+    $('btnLoadMoreBoards').addEventListener('click', function () { loadBoards(true); });
+    $('boardSearchInput').addEventListener('input', function (e) {
+      state.boardSearch = e.target.value || '';
+      renderBoards();
+    });
+
+    $('boardsContainer').addEventListener('click', function (e) {
+      var target = e.target.closest('[data-action]');
+      if (!target) return;
+      var action = target.getAttribute('data-action');
+      var boardId = target.getAttribute('data-board-id');
+
+      if (action === 'connect-pinterest') handleConnectClick('pinterest');
+      else if (action === 'open-setup') openSetupModal();
+      else if (action === 'retry-boards') loadBoards(false);
+      else if (action === 'open-board' && boardId) openBoard(boardId);
+      else if (action === 'transfer-board-quick' && boardId) {
+        var b = state.boards.find(function (x) { return x.id === boardId; });
+        startEntireBoardTransfer(b);
+      }
+    });
+
+    // Gallery
+    $('btnBackToBoards').addEventListener('click', function () { showGalleryView(false); });
+    $('btnRefreshPins').addEventListener('click', function () { loadPins(false); });
+    $('btnLoadMorePins').addEventListener('click', function () { loadPins(true); });
+    $('btnSelectAllLoaded').addEventListener('click', selectAllLoaded);
+    $('btnDeselectAll').addEventListener('click', deselectAll);
+    $('btnTransferSelected').addEventListener('click', startSelectedTransfer);
+    $('btnTransferEntireBoard').addEventListener('click', function () {
+      startEntireBoardTransfer(state.activeBoard);
+    });
+
+    $('pinsContainer').addEventListener('click', function (e) {
+      var retry = e.target.closest('[data-action="retry-pins"]');
+      if (retry) {
+        loadPins(false);
+        return;
+      }
+      var card = e.target.closest('.pin-card');
+      if (!card) return;
+      togglePinSelection(card.getAttribute('data-pin-id'));
+    });
+
+    $('pinsContainer').addEventListener('keydown', function (e) {
+      if (e.key !== ' ' && e.key !== 'Enter') return;
+      var card = e.target.closest('.pin-card');
+      if (!card) return;
+      e.preventDefault();
+      togglePinSelection(card.getAttribute('data-pin-id'));
+    });
+
+    // Transfer panel controls
+    $('btnResumeTransfer').addEventListener('click', function () {
+      if (state.activeJob) runTransferLoop(state.activeJob.jobId);
+    });
+    $('btnResumeJobPanel').addEventListener('click', function () {
+      if (state.activeJob) runTransferLoop(state.activeJob.jobId);
+    });
+    $('btnCancelFromBanner').addEventListener('click', cancelActiveTransfer);
+    $('btnCancelTransfer').addEventListener('click', cancelActiveTransfer);
+    $('btnRetryFailed').addEventListener('click', retryFailedItems);
+    $('btnDismissTransfer').addEventListener('click', dismissTransfer);
+
+    $('transferFilterRow').addEventListener('click', function (e) {
+      var chip = e.target.closest('.filter-chip');
+      if (!chip) return;
+      state.transferFilter = chip.getAttribute('data-filter') || 'all';
+      renderTransferPanel();
+    });
+
+    // History toggle
+    $('btnToggleHistory').addEventListener('click', function () {
+      var wrap = $('historyTableWrap');
+      var expanded = !wrap.hidden;
+      wrap.hidden = expanded;
+      $('btnToggleHistory').setAttribute('aria-expanded', String(!expanded));
+      $('historyChevron').textContent = expanded ? 'Show' : 'Hide';
+    });
+
+    // OAuth modal new-tab focus refresh
+    $('oauthNewTabLink').addEventListener('click', function () {
+      state.oauthPopupOpenedAt = Date.now();
+    });
+    window.addEventListener('focus', function () {
+      if (state.oauthPopupOpenedAt && (Date.now() - state.oauthPopupOpenedAt) < 15 * 60 * 1000) {
+        state.oauthPopupOpenedAt = 0;
+        verifyConnections(true);
+        $('oauthModal').hidden = true;
+      }
+    });
+
+    // Setup modal actions
+    $('btnCopyRedirectUri').addEventListener('click', function () {
+      var text = state.redirectUri || '';
+      if (!text) return;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text)
+          .then(function () { showToast('Redirect URI copied to clipboard.', 'success'); })
+          .catch(function () { showToast('Select and copy the URL manually.'); });
+      } else {
+        showToast('Select and copy the URL manually.');
+      }
+    });
+
+    $('btnClearDuplicates').addEventListener('click', function () {
+      if (!window.confirm('Clear all tracked duplicate transfer records? Pins already in Canva will no longer be flagged as duplicates.')) {
+        return;
+      }
+      callServer('clearDuplicateHistory')
+        .then(function (data) {
+          state.duplicateStats = data.duplicateStats || { totalEntries: 0 };
+          state.pins.forEach(function (p) { p.alreadyTransferred = false; });
+          renderDuplicateStats();
+          if (!$('gallerySection').hidden) renderPins();
+          showToast('Duplicate transfer history cleared.', 'success');
+        })
+        .catch(function (err) { showToast(err.message, 'error'); });
+    });
+
+    // Close modals
+    document.querySelectorAll('[data-close-modal]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var modal = $(btn.getAttribute('data-close-modal'));
+        if (modal) modal.hidden = true;
+      });
+    });
+
+    document.querySelectorAll('.modal-backdrop').forEach(function (backdrop) {
+      backdrop.addEventListener('click', function (e) {
+        if (e.target === backdrop) backdrop.hidden = true;
+      });
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        document.querySelectorAll('.modal-backdrop').forEach(function (m) { m.hidden = true; });
+      }
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
+</script>

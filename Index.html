@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="description" content="Pin2Canva — Private Pinterest-to-Canva image transfer studio.">
+  <title>Pin2Canva — Pinterest to Canva Transfer Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet">
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <button type="button" class="brand" id="btnHomeBrand" aria-label="Pin2Canva Home">
+        <svg class="brand-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <rect x="2" y="4" width="21" height="26" rx="6" fill="#B83238"/>
+          <rect x="13" y="8" width="21" height="24" rx="6" fill="#FFFFFF" stroke="#1F1B19" stroke-width="2"/>
+          <circle cx="12.5" cy="14" r="3" fill="#FAF7F4"/>
+          <path d="M18.5 23L22 18.5L25 22L27.5 19.5L30 23H18.5Z" fill="#0D6E7E"/>
+        </svg>
+        <span class="brand-wordmark">Pin2<span>Canva</span></span>
+      </button>
+
+      <div class="header-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="btnVerifyConnections">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          Refresh Status
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnOpenSetup">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          Setup &amp; Redirect URL
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-container">
+    <!-- OAuth / System Flash Banner -->
+    <div id="flashBanner" class="banner" hidden role="status" aria-live="polite">
+      <div class="banner-content">
+        <strong id="flashTitle"></strong>
+        <span id="flashMessage"></span>
+      </div>
+      <div class="banner-actions">
+        <button type="button" class="btn btn-ghost btn-xs" id="btnDismissFlash">Dismiss</button>
+      </div>
+    </div>
+
+    <!-- Interrupted Transfer Resume Banner -->
+    <div id="resumeBanner" class="banner banner-warning" hidden>
+      <div class="banner-content">
+        <strong id="resumeBannerTitle">Interrupted Transfer Ready to Resume</strong>
+        <span id="resumeBannerText"></span>
+      </div>
+      <div class="banner-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="btnResumeTransfer">Resume Transfer</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnCancelFromBanner">Cancel</button>
+      </div>
+    </div>
+
+    <!-- Welcome Section -->
+    <section class="welcome-section">
+      <div>
+        <h1 class="welcome-title">Move your Pinterest inspiration straight to Canva.</h1>
+        <p class="welcome-subtitle">
+          Connect your personal accounts, open any board, select the images you want—or transfer the whole board—directly into your Canva Uploads without manual downloads.
+        </p>
+      </div>
+      <div class="duplicate-counter" id="duplicateCounterPill" title="Tracks confirmed Canva uploads to prevent duplicates">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+        <span>Tracked transfers: <strong id="duplicateCountValue">0</strong></span>
+      </div>
+    </section>
+
+    <!-- Account Connection Cards -->
+    <section class="accounts-grid" aria-label="Account connections">
+      <!-- Pinterest Card -->
+      <article class="account-card" id="pinterestCard">
+        <div class="account-card-top">
+          <div class="account-identity">
+            <div class="provider-avatar provider-pinterest" aria-hidden="true">P</div>
+            <div>
+              <h2 class="account-name">Pinterest</h2>
+              <p class="account-detail" id="pinterestAccountDetail">Checking connection status…</p>
+            </div>
+          </div>
+          <span class="status-pill status-disconnected" id="pinterestStatusPill">
+            <span class="status-dot"></span>
+            <span id="pinterestStatusText">Checking</span>
+          </span>
+        </div>
+        <p class="account-meta" id="pinterestMetaText">
+          Requests read-only access: <code>boards:read</code> and <code>pins:read</code>.
+        </p>
+        <div class="account-card-actions">
+          <div id="pinterestPrimaryActions">
+            <button type="button" class="btn btn-primary btn-sm" id="btnConnectPinterest" disabled>
+              Connect Pinterest
+            </button>
+          </div>
+          <button type="button" class="btn btn-danger-ghost btn-sm" id="btnDisconnectPinterest" hidden>
+            Disconnect
+          </button>
+        </div>
+      </article>
+
+      <!-- Canva Card -->
+      <article class="account-card" id="canvaCard">
+        <div class="account-card-top">
+          <div class="account-identity">
+            <div class="provider-avatar provider-canva" aria-hidden="true">C</div>
+            <div>
+              <h2 class="account-name">Canva</h2>
+              <p class="account-detail" id="canvaAccountDetail">Checking connection status…</p>
+            </div>
+          </div>
+          <span class="status-pill status-disconnected" id="canvaStatusPill">
+            <span class="status-dot"></span>
+            <span id="canvaStatusText">Checking</span>
+          </span>
+        </div>
+        <p class="account-meta" id="canvaMetaText">
+          Uses OAuth 2.0 with PKCE: <code>asset:read</code> and <code>asset:write</code> for uploads &amp; status verification.
+        </p>
+        <div class="account-card-actions">
+          <div id="canvaPrimaryActions">
+            <button type="button" class="btn btn-dark btn-sm" id="btnConnectCanva" disabled>
+              Connect Canva
+            </button>
+          </div>
+          <button type="button" class="btn btn-danger-ghost btn-sm" id="btnDisconnectCanva" hidden>
+            Disconnect
+          </button>
+        </div>
+      </article>
+    </section>
+
+    <!-- Active Transfer Panel -->
+    <section id="transferPanel" class="transfer-panel" hidden aria-label="Transfer progress">
+      <div class="transfer-panel-header">
+        <div>
+          <h2 class="transfer-title">
+            <span id="transferPanelTitle">Transfer Progress</span>
+            <span class="status-pill status-processing" id="transferPhasePill">
+              <span class="status-dot"></span>
+              <span id="transferPhaseText">Working</span>
+            </span>
+          </h2>
+          <p class="transfer-subtitle" id="transferPanelSubtitle"></p>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnResumeJobPanel" hidden>Resume</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnRetryFailed" hidden>Retry Failed</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnCancelTransfer" hidden>Cancel Transfer</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnDismissTransfer" hidden>Close Summary</button>
+        </div>
+      </div>
+
+      <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="transferProgressTrack">
+        <div class="progress-fill" id="transferProgressFill"></div>
+      </div>
+
+      <div class="transfer-stats-grid">
+        <div class="stat-tile">
+          <div class="stat-label">Total</div>
+          <div class="stat-value" id="statTotal">0</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-label">Completed</div>
+          <div class="stat-value is-success" id="statCompleted">0</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-label">Processing</div>
+          <div class="stat-value is-warning" id="statProcessing">0</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-label">Waiting</div>
+          <div class="stat-value" id="statWaiting">0</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-label">Skipped</div>
+          <div class="stat-value" id="statSkipped">0</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-label">Failed</div>
+          <div class="stat-value is-danger" id="statFailed">0</div>
+        </div>
+      </div>
+
+      <div id="transferSummaryBox" class="summary-box" hidden>
+        <h4 id="transferSummaryHeading">Transfer Summary</h4>
+        <p id="transferSummaryText"></p>
+        <ul id="failedSummaryList" class="failed-summary-list" hidden></ul>
+      </div>
+
+      <div class="item-filter-row" id="transferFilterRow" role="tablist" aria-label="Filter transfer items">
+        <button type="button" class="filter-chip is-active" data-filter="all">All</button>
+        <button type="button" class="filter-chip" data-filter="waiting">Waiting</button>
+        <button type="button" class="filter-chip" data-filter="uploading">Uploading</button>
+        <button type="button" class="filter-chip" data-filter="processing">Processing</button>
+        <button type="button" class="filter-chip" data-filter="completed">Completed</button>
+        <button type="button" class="filter-chip" data-filter="skipped">Skipped</button>
+        <button type="button" class="filter-chip" data-filter="failed">Failed</button>
+      </div>
+
+      <div class="transfer-items-list" id="transferItemsList"></div>
+    </section>
+
+    <!-- Pinterest Boards View -->
+    <section id="boardsSection" class="section-block" aria-label="Pinterest boards">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Your Pinterest Boards</h2>
+          <p class="section-subtitle" id="boardsSubtitle">Connect Pinterest to load your accessible boards.</p>
+        </div>
+        <div class="section-controls">
+          <input type="search" id="boardSearchInput" class="search-input" placeholder="Filter loaded boards…" aria-label="Filter loaded boards" hidden>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshBoards" hidden>Refresh Boards</button>
+        </div>
+      </div>
+
+      <div id="boardsContainer"></div>
+
+      <div class="load-more-wrap" id="boardsLoadMoreWrap" hidden>
+        <button type="button" class="btn btn-secondary" id="btnLoadMoreBoards">Load More Boards</button>
+      </div>
+    </section>
+
+    <!-- Active Board Pin Gallery View -->
+    <section id="gallerySection" class="section-block" hidden aria-label="Board pins gallery">
+      <button type="button" class="breadcrumb-btn" id="btnBackToBoards">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+        Back to Boards
+      </button>
+
+      <div class="section-header">
+        <div>
+          <h2 class="section-title" id="galleryBoardTitle">Board</h2>
+          <p class="section-subtitle" id="galleryBoardMeta"></p>
+        </div>
+        <div class="section-controls">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshPins">Refresh Pins</button>
+        </div>
+      </div>
+
+      <div class="gallery-toolbar">
+        <div class="toolbar-group">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnSelectAllLoaded">Select All Loaded</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnDeselectAll">Deselect All</button>
+          <span class="selected-counter" id="selectedCounter">0 selected</span>
+        </div>
+
+        <div class="toolbar-group">
+          <label class="toggle-label" title="Skip pins already confirmed uploaded to this Canva account">
+            <input type="checkbox" id="chkSkipDuplicates" checked>
+            Skip duplicates
+          </label>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnTransferEntireBoard">
+            Transfer Entire Board
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnTransferSelected" disabled>
+            Transfer Selected
+          </button>
+        </div>
+      </div>
+
+      <div id="pinsContainer"></div>
+
+      <div class="load-more-wrap" id="pinsLoadMoreWrap" hidden>
+        <button type="button" class="btn btn-secondary" id="btnLoadMorePins">Load More Pins</button>
+      </div>
+    </section>
+
+    <!-- Recent Transfer History -->
+    <section id="historySection" class="section-block" hidden aria-label="Recent transfers">
+      <div class="history-card">
+        <button type="button" class="history-summary-btn" id="btnToggleHistory" aria-expanded="false">
+          <span>Recent Transfer History (<span id="historyCount">0</span>)</span>
+          <span id="historyChevron">Show</span>
+        </button>
+        <div class="history-table-wrap" id="historyTableWrap" hidden>
+          <table class="history-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Board / Mode</th>
+                <th>Status</th>
+                <th>Total</th>
+                <th>Completed</th>
+                <th>Skipped</th>
+                <th>Failed</th>
+              </tr>
+            </thead>
+            <tbody id="historyTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- OAuth Authorization Modal (uses direct user-gesture <a target="_top"> for GAS sandbox compatibility) -->
+  <div id="oauthModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="oauthModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title" id="oauthModalTitle">Authorize Account</h3>
+        <button type="button" class="modal-close" data-close-modal="oauthModal" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="oauthModalDesc"></p>
+        <div style="margin-top:16px;padding:12px 14px;background:var(--bg-canvas);border:1px solid var(--border);border-radius:var(--radius-sm);font-size:12.5px;">
+          <strong>Redirect URI registered for this app:</strong>
+          <div class="code-box" id="oauthModalRedirectUri" style="margin-top:6px;"></div>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <a id="oauthNewTabLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">Open in New Tab</a>
+        <a id="oauthContinueLink" href="#" target="_top" class="btn btn-primary">Continue</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Setup & Configuration Status Modal (never shows secrets or tokens) -->
+  <div id="setupModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="setupModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title" id="setupModalTitle">Setup &amp; Redirect URL</h3>
+        <button type="button" class="modal-close" data-close-modal="setupModal" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <p>Add this exact URL as an authorized <strong>Redirect URI</strong> in both your Pinterest Developer App and Canva Connect Integration:</p>
+        <div class="code-copy-row">
+          <div class="code-box" id="setupRedirectUri">(Deploy Web App to generate URL)</div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnCopyRedirectUri">Copy</button>
+        </div>
+
+        <ul class="config-list" id="setupConfigList"></ul>
+
+        <p style="font-size:12.5px;color:var(--ink-muted);">
+          Enter API keys in <strong>Apps Script Editor → Project Settings → Script Properties</strong>. Secrets and OAuth tokens are stored exclusively server-side and never sent to your browser.
+        </p>
+
+        <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <span style="font-size:13px;">Duplicate history records: <strong id="setupDuplicateCount">0</strong></span>
+          <button type="button" class="btn btn-danger-ghost btn-xs" id="btnClearDuplicates">Clear Duplicate History</button>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-dark btn-sm" data-close-modal="setupModal">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Safe non-secret server bootstrap data injected by doGet() -->
+  <script id="initialFlashData" type="application/json"><?!= initialFlashJson ?></script>
+  <script>
+    window.__PIN2CANVA_WEB_APP_URL__ = <?!= JSON.stringify(webAppUrl || '') ?>;
+  </script>
+
+  <?!= include('JavaScript'); ?>
+</body>
+</html>
